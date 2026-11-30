@@ -618,7 +618,10 @@ jobs:
               if grep -rqE "\b${sym}\b" "$KSU_TREE" --include='*.h' 2>/dev/null \
                  || grep -rqE "^[[:space:]]*(static[[:space:]]+)?(inline[[:space:]]+)?[A-Za-z_][A-Za-z0-9_[:space:]\*]*\b${sym}[[:space:]]*\(" \
                       "$KSU_TREE" --include='*.c' 2>/dev/null \
+                 || grep -rqE "^${sym}[[:space:]]*\(" "$KSU_TREE" --include='*.c' 2>/dev/null \
                  || grep -rqE "\(\*[[:space:]]*${sym}[[:space:]]*\)" "$KSU_TREE" --include='*.c' --include='*.h' 2>/dev/null; then
+                # (the 3rd alternative: kernel-style split definitions, return type on the line above -
+                #  RUN for 7a47fb4e: "long __visible __nocfi noinline\nsusfs_uname_wrap(const struct pt_regs *regs)")
                 # (the last alternative: a function-pointer variable, e.g. static void (*susfs_put_mark_fn)(...))
                 OURS="$OURS $sym"
                 continue
