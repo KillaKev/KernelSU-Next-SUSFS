@@ -1,0 +1,370 @@
+name: Build KernelSU-Next manager (spoofed) for a kernel build
+
+# =============================================================================
+# WHAT THIS BUILDS
+#   The KernelSU-Next manager APK (spoofed package name, ksud inside) from the SAME commit the
+#   kernel is built from, signed with a key that exists only for the length of this job.
+#
+# WHY IT EXISTS (2026-12-13, the CP4A.261205.008.B2 upgrade)
+#   The kernel and its userspace are a pair twice over:
+#     1. KERNEL_SU_UAPI_VERSION - a ksud/manager with another uapi leaves the phone with no `su`.
+#     2. the manager's signing certificate - the kernel only "crowns" an APK whose certificate
+#        is in KSU_NEXT_MANAGER_LIST.
+#   The kernel workflow used to DOWNLOAD the manager from upstream's "Build Manager CI". That
+#   needed a token, and on 2026-12-13 the API call itself got a 403, so the kernel shipped alone
+#   and the phone came up unrooted after the OTA. Worse, the OLD manager on the phone carried the
+#   same upstream certificate, so the kernel kept crowning it and the NEW one said "Not
+#   installed" until the old package was removed by hand.
+#   Building the manager here removes both problems:
+#     * same commit            -> the uapi cannot disagree
+#     * a per-run signing key  -> this kernel trusts exactly one APK, the one from its own run;
+#                                 an older manager can never be crowned in its place
+#
+# THE KEY IS EPHEMERAL ON PURPOSE
+#   This repo is public, and whoever holds the key the kernel trusts can build an app that the
+#   kernel hands root to. So the key is generated in this job, used once, and never leaves the
+#   runner: only the certificate's size and SHA-256 (public by nature - they are in every APK)
+#   are published, as the `manager_sig` output the kernel job compiles in.
+#
+# RUNNING IT ON ITS OWN (workflow_dispatch) only proves the recipe still builds: no kernel
+# trusts the APK it produces.
+#
+# The build steps mirror the fork's own .github/workflows (ksuinit.yml, ksud.yml,
+# build-manager-ci.yml). Its LKMs are deliberately not built: they only matter for patching a
+# boot image in LKM mode, and this kernel has KernelSU built in.
+# =============================================================================
+
+on:
+  workflow_call:
+    inputs:
+      ksu_repo:
+        description: 'KernelSU-Next git URL (the SUSFS fork the kernel uses)'
+        required: false
+        default: 'https://github.com/pershoot/KernelSU-Next.git'
+        type: string
+      ksu_ref:
+        description: 'Branch, tag or commit to build'
+        required: false
+        default: 'dev-susfs'
+        type: string
+      artifact_name:
+        description: 'Name of the uploaded artifact'
+        required: false
+        default: 'ksu-manager-spoofed'
+        type: string
+    outputs:
+      ksu_sha:
+        description: 'The commit that was built - the kernel job must build KernelSU from exactly this'
+        value: ${{ jobs.manager.outputs.ksu_sha }}
+      uapi:
+        description: 'KERNEL_SU_UAPI_VERSION of that commit'
+        value: ${{ jobs.manager.outputs.uapi }}
+      manager_sig:
+        description: 'Signing certificate as the kernel wants it: 0x<size>:<sha256>'
+        value: ${{ jobs.manager.outputs.manager_sig }}
+      apk:
+        description: 'File name of the APK inside the artifact'
+        value: ${{ jobs.manager.outputs.apk }}
+      package:
+        description: 'The spoofed package name'
+        value: ${{ jobs.manager.outputs.package }}
+      version:
+        description: 'Manager version name'
+        value: ${{ jobs.manager.outputs.version }}
+      artifact_name:
+        description: 'Name of the uploaded artifact'
+        value: ${{ inputs.artifact_name }}
+  workflow_dispatch:
+    inputs:
+      ksu_repo:
+        description: 'KernelSU-Next git URL'
+        required: false
+        default: 'https://github.com/pershoot/KernelSU-Next.git'
+        type: string
+      ksu_ref:
+        description: 'Branch, tag or commit to build (test build: no kernel trusts this APK)'
+        required: false
+        default: 'dev-susfs'
+        type: string
+      artifact_name:
+        description: 'Name of the uploaded artifact'
+        required: false
+        default: 'ksu-manager-spoofed'
+        type: string
+
+jobs:
+  manager:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      ksu_sha: ${{ steps.src.outputs.sha }}
+      uapi: ${{ steps.src.outputs.uapi }}
+      manager_sig: ${{ steps.key.outputs.sig }}
+      apk: ${{ steps.verify.outputs.apk }}
+      package: ${{ steps.verify.outputs.package }}
+      version: ${{ steps.verify.outputs.version }}
+
+    env:
+      KSU_REPO: ${{ inputs.ksu_repo }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      KSU_DIR: ${{ github.workspace }}/ksu
+
+    steps:
+      # ---------------------------------------------------------------- 1. source
+      # A FULL clone, not a shallow one: the manager's and ksud's version code is a commit count
+      # (30000 + rev-list --count of the merge-base with origin/dev) and the version name comes
+      # from `git describe`, so a shallow tree builds an APK that calls itself v0.0.0.
+      # The local branch must be called dev-something for the same reason: both build scripts
+      # derive "dev" from the branch name to find that merge-base, and a detached HEAD has none.
+      - name: Fetch KernelSU-Next at the requested ref
+        id: src
+        run: |
+          set -o pipefail
+          git clone "$KSU_REPO" "$KSU_DIR"
+          cd "$KSU_DIR"
+          if git rev-parse -q --verify "refs/remotes/origin/$KSU_REF^{commit}" >/dev/null; then
+            SHA="$(git rev-parse "refs/remotes/origin/$KSU_REF^{commit}")"
+            LOCAL="$KSU_REF"
+          else
+            git fetch origin "$KSU_REF" || true
+            SHA="$(git rev-parse -q --verify "$KSU_REF^{commit}" || git rev-parse -q --verify 'FETCH_HEAD^{commit}' || true)"
+            LOCAL="dev-susfs"
+          fi
+          test -n "$SHA" || { echo "::error::cannot resolve $KSU_REF in $KSU_REPO"; exit 1; }
+          git checkout -B "$LOCAL" "$SHA"
+          echo "KernelSU-Next: $KSU_REPO @ $KSU_REF -> $SHA (local branch $LOCAL)"
+
+          for d in manager userspace/ksud userspace/ksuinit uapi; do
+            test -d "$d" || { echo "::error::$d is missing in this tree - it cannot build a manager"; exit 1; }
+          done
+          UAPI="$(grep -oE 'KERNEL_SU_UAPI_VERSION[[:space:]]*=[[:space:]]*[0-9]+' uapi/supercall.h | grep -oE '[0-9]+' | head -1 || true)"
+          case "$UAPI" in
+            ''|*[!0-9]*) echo "::error::cannot parse KERNEL_SU_UAPI_VERSION from uapi/supercall.h"; exit 1 ;;
+          esac
+          echo "KERNEL_SU_UAPI_VERSION = $UAPI"
+
+          # The toolchain pins live in the fork's own workflows and move with it. Read them from
+          # the tree being built rather than hard-coding them here; fall back to the values that
+          # were current when this was written (2026-12).
+          NDK="$(grep -oE 'ndk-version:[[:space:]]*r[0-9]+[a-z]?' .github/workflows/ksud.yml 2>/dev/null | grep -oE 'r[0-9]+[a-z]?' | head -1 || true)"
+          CROSS_REV="$(grep -oE 'cross-rs/cross[[:space:]]+--rev[[:space:]]+[0-9a-f]+' .github/workflows/ksud.yml 2>/dev/null | grep -oE '[0-9a-f]+$' | head -1 || true)"
+          echo "toolchain pins from the tree: ndk=${NDK:-<none, using r29>} cross=${CROSS_REV:-<none, using 66845c1>}"
+          {
+            echo "sha=$SHA"
+            echo "uapi=$UAPI"
+            echo "ndk=${NDK:-r29}"
+            echo "cross_rev=${CROSS_REV:-66845c1}"
+          } >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------- 2. toolchains
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ steps.src.outputs.ndk }}
+
+      - name: Setup Rust
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+
+      # ---------------------------------------------------------------- 3. spoof
+      # Before the key is written: the script runs sed over EVERY file under manager/, and a
+      # keystore is not something to run sed over.
+      - name: Spoof the package id
+        working-directory: ${{ env.KSU_DIR }}/manager
+        run: |
+          test -f spoof || { echo "::error::manager/spoof is missing - this tree cannot build a spoofed manager"; exit 1; }
+          chmod +x spoof
+          ./spoof
+
+      # ---------------------------------------------------------------- 4. the signing key
+      # Generated here, used by Gradle below, gone with the runner. Only the certificate's size
+      # and SHA-256 leave the job: that pair is exactly what the kernel compares (apk_sign.c
+      # reads the first certificate of the APK's v2 signing block, checks its length, then its
+      # SHA-256), in the "0x<size>:<sha256>" form KSU_NEXT_MANAGER_LIST takes.
+      - name: Generate this run's signing key
+        id: key
+        working-directory: ${{ env.KSU_DIR }}/manager
+        run: |
+          set -o pipefail
+          PASS="$(openssl rand -hex 24)"
+          echo "::add-mask::$PASS"
+          keytool -genkeypair -noprompt -keystore key.jks -storetype PKCS12 \
+            -storepass "$PASS" -keypass "$PASS" -alias ksu \
+            -keyalg RSA -keysize 2048 -sigalg SHA256withRSA -validity 10950 \
+            -dname "CN=kodiak kernel CI run ${GITHUB_RUN_ID}"
+          keytool -exportcert -keystore key.jks -storepass "$PASS" -alias ksu -file "$RUNNER_TEMP/manager-cert.der"
+          SIZE="$(stat -c%s "$RUNNER_TEMP/manager-cert.der")"
+          HASH="$(sha256sum "$RUNNER_TEMP/manager-cert.der" | awk '{print $1}')"
+          SIG="$(printf '0x%x:%s' "$SIZE" "$HASH")"
+          echo "$SIG" | grep -qE '^0x[0-9a-f]+:[0-9a-f]{64}$' || { echo "::error::malformed signature pair: $SIG"; exit 1; }
+          # A trailing newline first: gradle.properties in the tree may not end with one.
+          {
+            echo
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$PASS"
+            echo "KEY_ALIAS=ksu"
+            echo "KEY_PASSWORD=$PASS"
+          } >> gradle.properties
+          echo "certificate: $SIZE bytes, sha256 $HASH"
+          echo "sig=$SIG"   >> "$GITHUB_OUTPUT"
+          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
+
+      # ---------------------------------------------------------------- 5. ksuinit
+      # ksud embeds whatever sits in userspace/ksud/bin/aarch64. ksuinit is only used when ksud
+      # patches a boot image for LKM mode, which this built-in kernel never needs - so a failure
+      # here is a warning, not a reason to throw the manager away.
+      - name: Build ksuinit (best effort)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          (
+            set -e
+            LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            export CLANG_PATH="$LLVM_BIN/aarch64-linux-android26-clang"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_PATH"
+            BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+            export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+            cd "$KSU_DIR/userspace/ksuinit"
+            cargo build --target=aarch64-linux-android --release
+            cp -f target/aarch64-linux-android/release/ksuinit "$KSU_DIR/userspace/ksud/bin/aarch64/ksuinit"
+            echo "ksuinit built: $(stat -c%s "$KSU_DIR/userspace/ksud/bin/aarch64/ksuinit") bytes"
+          ) || echo "::warning::ksuinit did not build - the manager will not be able to patch LKM boot images (irrelevant for a built-in kernel)"
+
+      # ---------------------------------------------------------------- 6. ksud
+      - name: Install cross
+        run: |
+          RUSTFLAGS="" cargo install cross --git https://github.com/cross-rs/cross --rev "${{ steps.src.outputs.cross_rev }}"
+
+      - name: Build ksud (aarch64-linux-android)
+        working-directory: ${{ env.KSU_DIR }}
+        env:
+          # Kept byte-for-byte as the fork's ksud.yml has it (the variable is NOT expanded there
+          # either); cross passes it through to bindgen inside its container.
+          BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android: >
+            --sysroot=$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot
+            -I$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android
+            -I$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include
+        run: |
+          set -o pipefail
+          # cross builds inside a container that has no assembler for this file, so the fork
+          # prepares the object on the host first; build.rs picks it up.
+          if [ -f userspace/ksud/src/lkm_image_bootstrap.S ]; then
+            clang --target=aarch64-linux-gnu -c -nostdlib \
+              -o userspace/ksud/.lkm_image_bootstrap.o \
+              userspace/ksud/src/lkm_image_bootstrap.S
+          fi
+          CROSS_NO_WARNINGS=0 cross build --target aarch64-linux-android --release --manifest-path ./userspace/ksud/Cargo.toml
+          KSUD="userspace/ksud/target/aarch64-linux-android/release/ksud"
+          test -f "$KSUD" || { echo "::error::$KSUD was not produced"; exit 1; }
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          cp -f "$KSUD" manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+          echo "ksud: $(stat -c%s "$KSUD") bytes, sha256 $(sha256sum "$KSUD" | awk '{print $1}')"
+
+      # ---------------------------------------------------------------- 7. the APK
+      - name: Build the manager with Gradle
+        working-directory: ${{ env.KSU_DIR }}/manager
+        run: ./gradlew clean assembleRelease
+
+      # ---------------------------------------------------------------- 8. gates
+      # The whole point of this workflow is that the kernel crowns this APK, so check what the
+      # kernel will check instead of trusting Gradle:
+      #   * the signer certificate is the one whose size/hash we are about to hand the kernel
+      #   * there is a v2 signature and NO v3 block - apk_sign.c rejects an APK whose signing
+      #     block holds any id other than v2 and the verity padding
+      #   * ksud really is inside
+      - name: Verify the APK the way the kernel will
+        id: verify
+        working-directory: ${{ env.KSU_DIR }}/manager
+        env:
+          WANT_HASH: ${{ steps.key.outputs.hash }}
+        run: |
+          set -o pipefail
+          APK="$(find app/build/outputs/apk/release -type f -name '*.apk' | head -1 || true)"
+          test -n "$APK" || { echo "::error::Gradle produced no release APK"; exit 1; }
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          echo "APK: $APK ($(stat -c%s "$APK") bytes), build-tools: $BT"
+
+          "$BT/apksigner" verify -v --print-certs "$APK" | tee "$RUNNER_TEMP/apksigner.txt"
+          GOT="$(grep -m1 -E 'Signer #1 certificate SHA-256 digest' "$RUNNER_TEMP/apksigner.txt" | awk '{print $NF}')"
+          [ "$GOT" = "$WANT_HASH" ] || {
+            echo "::error::the APK is signed with certificate $GOT, not this run's $WANT_HASH - the kernel would not crown it"
+            exit 1; }
+          grep -qE 'v2 scheme.*: true' "$RUNNER_TEMP/apksigner.txt" || {
+            echo "::error::the APK has no v2 signature - the kernel only reads the v2 block"; exit 1; }
+          if grep -qE 'v3(\.[0-9])? scheme.*: true' "$RUNNER_TEMP/apksigner.txt"; then
+            echo "::error::the APK carries a v3 signature block - the kernel's apk_sign.c rejects any block besides v2"
+            exit 1
+          fi
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libksud.so' || {
+            echo "::error::the APK does not contain lib/arm64-v8a/libksud.so"; exit 1; }
+
+          PKG="$("$BT/aapt2" dump packagename "$APK" 2>/dev/null | head -1 || true)"
+          VER="$("$BT/aapt2" dump badging "$APK" 2>/dev/null | grep -m1 -oE "versionName='[^']*'" | cut -d"'" -f2 || true)"
+          case "$PKG" in
+            com.rifsxd.ksunext) echo "::error::the package id was not spoofed"; exit 1 ;;
+          esac
+          echo "package: ${PKG:-?}  version: ${VER:-?}"
+
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          cp -f "$APK" "$OUT/"
+          {
+            echo "apk=$(basename "$APK")"
+            echo "package=$PKG"
+            echo "version=$VER"
+            echo "ksu_repo=$KSU_REPO"
+            echo "ksu_sha=${{ steps.src.outputs.sha }}"
+            echo "uapi=${{ steps.src.outputs.uapi }}"
+            echo "manager_sig=${{ steps.key.outputs.sig }}"
+            echo "sha256=$(sha256sum "$APK" | awk '{print $1}')"
+          } | tee "$OUT/manager-info.txt"
+          {
+            echo "apk=$(basename "$APK")"
+            echo "package=$PKG"
+            echo "version=$VER"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Destroy the signing key
+        if: ${{ always() }}
+        run: |
+          rm -f "$KSU_DIR/manager/key.jks" "$RUNNER_TEMP/manager-cert.der"
+          if [ -f "$KSU_DIR/manager/gradle.properties" ]; then
+            sed -i '/^KEYSTORE_\|^KEY_/d' "$KSU_DIR/manager/gradle.properties"
+          fi
+
+      - name: Upload the manager
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## KernelSU-Next manager (spoofed)"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Source | $KSU_REPO @ ${{ steps.src.outputs.sha || 'not resolved' }} |"
+            echo "| uapi | ${{ steps.src.outputs.uapi || '?' }} |"
+            echo "| APK | ${{ steps.verify.outputs.apk || 'not built' }} |"
+            echo "| Package | ${{ steps.verify.outputs.package || '?' }} |"
+            echo "| Version | ${{ steps.verify.outputs.version || '?' }} |"
+            echo "| Certificate | ${{ steps.key.outputs.sig || '?' }} (key generated for this run and destroyed) |"
+            echo
+            echo "Only a kernel built in the same run trusts this APK."
+          } >> "$GITHUB_STEP_SUMMARY"
