@@ -64,9 +64,35 @@ on:
           - none
 
 jobs:
+  # ---------------------------------------------------------------- 0. the manager, first
+  # The KernelSU-Next manager is built from the SAME commit as the kernel's KernelSU and signed
+  # with a key that exists only for that job (see build-ksu-manager.yml for the why). It runs
+  # BEFORE the kernel because the kernel has to compile two of its results in:
+  #   ksu_sha      the commit - so kernel and userspace share one uapi by construction
+  #   manager_sig  the APK's certificate - so this kernel crowns that APK and nothing else,
+  #                in particular not the previous manager still installed on the phone
+  # ~15 minutes, and it replaces a download from upstream's CI that needed a token and still
+  # left the 2026-12-13 kernel without a manager.
+  manager:
+    if: ${{ inputs.patches != 'none' }}
+    uses: ./.github/workflows/build-ksu-manager.yml
+    with:
+      ksu_repo: https://github.com/pershoot/KernelSU-Next.git
+      ksu_ref: dev-susfs
+
   build:
+    needs: manager
+    # `patches: none` skips the manager job; a skipped `needs` would skip this job too.
+    if: ${{ !cancelled() && (needs.manager.result == 'success' || needs.manager.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 200
+    env:
+      KSU_PIN_SHA: ${{ needs.manager.outputs.ksu_sha }}
+      KSU_MANAGER_SIG: ${{ needs.manager.outputs.manager_sig }}
+      KSU_MANAGER_UAPI: ${{ needs.manager.outputs.uapi }}
+      KSU_MANAGER_APK: ${{ needs.manager.outputs.apk }}
+      KSU_MANAGER_PACKAGE: ${{ needs.manager.outputs.package }}
+      KSU_MANAGER_VERSION: ${{ needs.manager.outputs.version }}
 
     steps:
       - name: Checkout this repo (workflow + scripts)
@@ -334,7 +360,13 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel"
 
           KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
-          KSU_REF="dev-susfs"   # always the tip of the SUSFS fork; the resolved SHA is printed below and recorded in the summary
+          # The exact commit the manager job built from (it resolved the tip of dev-susfs). Building
+          # the kernel from the branch name instead could land on a newer commit with another
+          # uapi if the fork moved in between - the mismatch this pairing exists to rule out.
+          KSU_REF="${KSU_PIN_SHA:-}"
+          test -n "$KSU_REF" || { echo "::error::the manager job published no commit (ksu_sha) - cannot pair the kernel with its manager"; exit 1; }
+          echo "$KSU_MANAGER_SIG" | grep -qE '^0x[0-9a-f]+:[0-9a-f]{64}$' \
+            || { echo "::error::the manager job published no usable certificate (manager_sig='$KSU_MANAGER_SIG')"; exit 1; }
           echo "KernelSU-Next: $KSU_REPO @ $KSU_REF"
 
           # setup.sh must come from the very ref we want, otherwise the checkout below is a
@@ -387,6 +419,31 @@ jobs:
           sed -i "s/^KSU_VERSION_FALLBACK := 1$/KSU_VERSION_FALLBACK := ${KSU_VERSION}/"             Kbuild || true
           KSU_GIT_TAG="$(git describe --tags --abbrev=0 2>/dev/null || echo v0.0.1)"
           sed -i "s/^KSU_VERSION_TAG_FALLBACK := v0.0.1$/KSU_VERSION_TAG_FALLBACK := ${KSU_GIT_TAG}/" Kbuild || true
+
+          # ---------------------------------------------------------------------------------
+          # TRUST THIS RUN'S MANAGER, AND ONLY IT (2026-12-13 lesson).
+          # The kernel crowns as manager any installed APK whose signing certificate is in
+          # KSU_NEXT_MANAGER_LIST ("0x<cert size>:<cert sha256>", comma separated). The fork's
+          # default lists upstream's and pershoot's release keys - which every older manager on
+          # the phone also carries. After the 2026-12-13 OTA that is exactly what happened: the
+          # kernel crowned the OLD manager (wrong uapi, so no su) and the new one sat there saying
+          # "Not installed" until the old package was uninstalled.
+          # The list is therefore REPLACED with the certificate of the APK the manager job just
+          # built. One kernel, one manager; a stale one is simply not a manager any more.
+          # Kbuild only assigns the default under `ifndef`, so the default line is rewritten in
+          # place, and the result is asserted - a silent no-op here would ship a kernel that
+          # trusts the upstream keys and not ours.
+          # ---------------------------------------------------------------------------------
+          grep -qE '^KSU_NEXT_MANAGER_LIST[[:space:]]*:=' Kbuild || {
+            echo "::error::Kbuild has no 'KSU_NEXT_MANAGER_LIST :=' default - the fork changed how manager signatures are configured"
+            grep -n -i 'MANAGER' Kbuild || true
+            exit 1; }
+          sed -i -E "s|^KSU_NEXT_MANAGER_LIST[[:space:]]*:=.*|KSU_NEXT_MANAGER_LIST := ${KSU_MANAGER_SIG}|" Kbuild
+          [ "$(grep -cE '^KSU_NEXT_MANAGER_LIST[[:space:]]*:=' Kbuild)" = "1" ] \
+            && grep -qxF "KSU_NEXT_MANAGER_LIST := ${KSU_MANAGER_SIG}" Kbuild \
+            || { echo "::error::could not set KSU_NEXT_MANAGER_LIST in Kbuild"; grep -n 'KSU_NEXT_MANAGER_LIST' Kbuild || true; exit 1; }
+          echo "manager signatures this kernel will accept: $(grep -E '^KSU_NEXT_MANAGER_LIST[[:space:]]*:=' Kbuild)"
+
           echo "KSU_COMMIT=$(git rev-parse --short HEAD)"  >> "$GITHUB_ENV"
           echo "KSU_VERSION=$KSU_VERSION"                  >> "$GITHUB_ENV"
           echo "KSU_GIT_TAG=$KSU_GIT_TAG"                  >> "$GITHUB_ENV"
@@ -407,17 +464,25 @@ jobs:
         # silent until you go looking for `su`. On 2026-10-04 this kernel declared 5 while the
         # phone - and, worse, this workflow's OWN AnyKernel3 payload (a hard-pinned v3.4.0 release
         # APK, uapi 4) - carried 4, so the phone came up with no root and no dmesg to say why. The
-        # pair is therefore resolved HERE, before the two-hour build, from source files only
-        # (nothing aarch64 runs on this x86 runner): the kernel's own uapi/supercall.h against the
-        # same file at the head of the latest upstream 'Build Manager CI' run. Disagreement stops
-        # the build, because that kernel could not be rooted. Logic lives in
+        # pair is therefore made in THIS run: the `manager` job built the APK from the commit the
+        # kernel was just pinned to. Here the APK is fetched from that job and the pairing is
+        # proved rather than assumed, before the two-hour build and from source files only
+        # (nothing aarch64 runs on this x86 runner): same commit, same uapi, ksud inside the APK.
+        # Disagreement stops the build, because that kernel could not be rooted. Logic lives in
         # .github/scripts/kodiak/ksu-userspace.sh so it is reviewable and testable on its own.
-      - name: KernelSU-Next userspace - resolve the CI pair and gate on uapi
+        # Until 2026-12-13 this step downloaded upstream's "Build Manager CI" APK instead; that
+        # needed a KSU_CI_TOKEN secret and its API call was refused (403) on the one run that
+        # mattered, so the kernel shipped without a manager. Nothing is downloaded from outside
+        # the run any more, and the secret is no longer read.
+      - name: KernelSU-Next userspace - fetch the manager built for this kernel
         if: ${{ inputs.patches != 'none' }}
-        env:
-        # Optional. GitHub requires a token even for a PUBLIC repo's artifact zip, so without
-        # this secret the gate still runs but the matching userspace cannot be downloaded.
-          KSU_CI_TOKEN: ${{ secrets.KSU_CI_TOKEN }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.manager.outputs.artifact_name }}
+          path: userspace/manager
+
+      - name: KernelSU-Next userspace - gate the pair (commit, uapi, ksud)
+        if: ${{ inputs.patches != 'none' }}
         run: |
           set -o pipefail
           S=".github/scripts/kodiak/ksu-userspace.sh"
@@ -1677,6 +1742,26 @@ jobs:
             "$KERNEL_PREFIX" \
             "${{ inputs.patches }}"
 
+      # The Kbuild edit that makes this kernel trust this run's manager is only worth anything
+      # if it reached the binary. KSU_NEXT_MANAGER_LIST is a string literal the kernel walks at
+      # runtime, so it sits in the Image verbatim: this run's "0x<size>:<sha256>" must be there,
+      # and the fork's default (upstream's release certificate, which every OLD manager carries)
+      # must not - that default is what crowned the stale manager after the 2026-12-13 OTA.
+      - name: Gate - the Image trusts this run's manager and no other
+        if: ${{ inputs.patches != 'none' }}
+        run: |
+          IMG="$GITHUB_WORKSPACE/kernel/bazel-bin/common/kernel_aarch64/Image"
+          UPSTREAM_CERT="79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7"
+          if ! grep -a -q -F "$KSU_MANAGER_SIG" "$IMG"; then
+            echo "::error::this run's manager certificate ($KSU_MANAGER_SIG) is not in the Image - the kernel would not accept ${KSU_MANAGER_APK:-the manager}"
+            exit 1
+          fi
+          if grep -a -q -F "$UPSTREAM_CERT" "$IMG"; then
+            echo "::error::the Image still carries upstream's manager certificate - an older manager on the phone would be crowned instead of this run's"
+            exit 1
+          fi
+          echo "ok: the Image accepts $KSU_MANAGER_SIG and nothing else"
+
       # -------------------------------------------------------- 13. package AnyKernel3
       # Why AnyKernel3 instead of a hand-built boot.img: the Pixel boot header carries the OS
       # version / patch level / AVB hash footer, and AK3 does the repack ON THE PHONE from the
@@ -1719,18 +1804,18 @@ jobs:
           # THE PINNED v3.4.0 APK *WAS* THE MISMATCH. It is a uapi 4 build; this kernel is built
           # from dev-susfs HEAD and declares uapi 5 - so every AK3 flash installed a ksud the
           # kernel would not talk to and the phone came up without su (run #38, 2026-10-04).
-          # The userspace now comes from userspace/ksud, filled in by the gate step above, which
-          # resolved the latest upstream Build Manager CI run AND proved its uapi equals this
-          # kernel's. The hash pins are gone on purpose: a hard-coded hash cannot follow a moving
+          # The userspace now comes from userspace/ksud, filled in by the gate step above from the
+          # manager APK this run's `manager` job built out of the kernel's own KernelSU commit.
+          # The hash pins are gone on purpose: a hard-coded hash cannot follow a moving
           # KernelSU, and keeping one is exactly what pinned us to a stale userspace. Provenance
-          # is the CI run id/sha plus the uapi gate, and the run summary records both.
+          # is the commit plus the uapi gate, and the run summary records both.
           if [ -f "$GITHUB_WORKSPACE/userspace/ksud" ]; then
           cp -f "$GITHUB_WORKSPACE/userspace/ksud" "$A/ksud"
           chmod 0755 "$A/ksud"
-          echo "ksud from CI run ${KSU_CI_ID:-?} (uapi ${KSU_CI_UAPI:-?}): $(stat -c%s "$A/ksud") bytes, sha256 $(sha256sum "$A/ksud" | awk '{print $1}')"
-          else
-          echo "::warning::no matching userspace was fetched, so this AK3 zip ships the Image only."
-          echo "::warning::after flashing, install 'manager-spoofed' from ${KSU_CI_URL:-the KernelSU-Next CI} by hand - never an older manager, that is what breaks root."
+          echo "ksud from this run's manager (commit ${KSU_PIN_SHA:-?}, uapi ${KSU_UAPI:-?}): $(stat -c%s "$A/ksud") bytes, sha256 $(sha256sum "$A/ksud" | awk '{print $1}')"
+          elif [ "${{ inputs.patches }}" != "none" ]; then
+          echo "::error::userspace/ksud is missing - the pairing gate should have produced it"
+          exit 1
           fi
 
 
@@ -1943,7 +2028,8 @@ jobs:
             echo "| KernelSU-Next | dev-susfs @ ${KSU_COMMIT:-n/a} (v${KSU_VERSION:-?}, ${KSU_GIT_TAG:-?}) |"
             echo "| SUSFS | ${SUSFS_BRANCH:-n/a} @ ${SUSFS_COMMIT:-n/a} ${SUSFS_DATE:-} (${SUSFS_VERSION:-n/a}) |"
             echo "| Features | ${FEATURES:-?} (heybooboo phases 1-5) + NoMount @ ${NOMOUNT_COMMIT:-?} |"
-            echo "| Userspace | KernelSU-Next uapi ${KSU_UAPI:-n/a}; latest Build Manager CI ${KSU_CI_SHA:-not resolved} (uapi ${KSU_CI_UAPI:-?}), run ${KSU_CI_ID:-n/a} |"
+            echo "| Manager | ${KSU_MANAGER_APK:-not built} - built in this run from ${KSU_PIN_SHA:-n/a} (uapi ${KSU_UAPI:-n/a}), package ${KSU_MANAGER_PACKAGE:-?}, version ${KSU_MANAGER_VERSION:-?} |"
+            echo "| Manager certificate | ${KSU_MANAGER_SIG:-n/a} - the ONLY one this kernel accepts (per-run key, destroyed after signing) |"
             echo "| boot.img made with | magiskboot from Magisk ${MAGISK_VERSION:-?} |"
             echo
             echo "### Automatic gates"
@@ -1961,8 +2047,9 @@ jobs:
               echo "- fastboot: fastboot flash boot ${FILE_NAME}-boot.img   (same size, header and AVB footer as the factory boot.img; the unlocked bootloader shows the usual orange warning)"
             fi
             echo "- or install ${FILE_NAME}-AnyKernel3.zip with KernelFlasher; it repacks the live boot partition."
-            if [ -n "${KSU_CI_URL:-}" ]; then
-              echo "- Install the MATCHING KernelSU manager: ${FILE_NAME}-manager-spoofed.apk (CI run ${KSU_CI_ID}, uapi ${KSU_CI_UAPI}). An older manager leaves su missing."
+            if [ -n "${KSU_MANAGER_APK_SHIPPED:-}" ]; then
+              echo "- AFTER the first boot on this kernel, swap the manager - this kernel accepts only ${KSU_MANAGER_APK_SHIPPED}, so root stays off until it is installed:"
+              echo "  \`bash ${FILE_NAME}-swap-manager.sh ${KSU_MANAGER_APK_SHIPPED}\` (installs it, removes every older KernelSU manager, checks su), then re-enable root for adb shell in the manager if you use it, and reboot once so the modules load with the new ksud."
             fi
             echo "- Before flashing, back up the current image: adb shell su -c 'dd if=/dev/block/by-name/boot_a of=/sdcard/boot_a-pre-ci.img'"
             echo "- Also in the artifact: the two gate reports, Module.symvers, BTF, Image, Image.lz4."

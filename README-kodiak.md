@@ -118,9 +118,12 @@ powershell -ExecutionPolicy Bypass -File C:\Users\coolk\workspace\pixel11_kernel
 | `patches` | `ksu-susfs` | `ksu-susfs`, `ksun-only` (no SUSFS), or `none` = **VANILLA CONTROL**. Anything but `none` also gets the full heybooboo feature set (phases 1-5) and NoMount. |
 
 Everything else is fixed: KernelSU-Next is `pershoot/KernelSU-Next@dev-susfs`, SUSFS is the tip of the
-GitLab branch for the KMI, and the userspace is the latest matching Build Manager CI run.
+GitLab branch for the KMI, and the userspace (the manager APK with `ksud` inside) is **built in the
+same run from the same KernelSU commit** - see [The manager is built with the kernel](#the-manager-is-built-with-the-kernel).
 
-Output: `<name>-boot.img` is the factory `boot.img` with its kernel swapped by `magiskboot` from the
+Output: `<name>-manager-spoofed.apk` is the only KernelSU manager this kernel accepts, and
+`<name>-swap-manager.sh` installs it and removes the one it replaces.
+`<name>-boot.img` is the factory `boot.img` with its kernel swapped by `magiskboot` from the
 **latest Magisk APK**, so the header, kernel compression, partition size and AVB footer are the
 factory ones (`verify_boot_img.py` checks this and that the kernel inside is byte-identical to the
 built `Image`). `<name>-AnyKernel3.zip` is still produced for KernelFlasher.
@@ -140,7 +143,50 @@ still uploaded, and the run summary shows both results.
 Reports: `<name>-crc-report.txt`, `<name>-struct-report.txt`.
 
 Expect **~45–90 minutes** for `ksu-susfs` (kleaf `--config=fast --config=stamp`, one
-architecture, no GKI module build).
+architecture, no GKI module build), plus about 15 minutes up front for the manager job, which
+has to finish before the kernel job starts.
+
+### The manager is built with the kernel
+
+The kernel and the KernelSU manager are a pair in two ways, and each has cost root once:
+
+| What must match | What a mismatch looks like | When it bit |
+|---|---|---|
+| `KERNEL_SU_UAPI_VERSION` (kernel ↔ `ksud`/manager) | no `su`, modules do not load, nothing in the UI says why | 2026-10-04, 2026-12-13 |
+| the manager APK's signing certificate (the kernel only "crowns" an APK whose certificate it was compiled to accept) | the manager says **Not installed** | 2026-12-13 |
+
+Until 2026-12-13 the workflow downloaded the manager from upstream's "Build Manager CI". That
+needed a token, the API call was refused on the run that mattered, and the kernel shipped alone.
+On the phone, the previous manager carried the same upstream certificate as the new one, so the
+kernel kept crowning the **old** one (wrong uapi, so no root) until it was uninstalled.
+
+So the run now starts with a `manager` job (`.github/workflows/build-ksu-manager.yml`):
+
+1. clones `pershoot/KernelSU-Next@dev-susfs` and records the commit;
+2. builds `ksuinit`, `ksud` and the **spoofed** manager from it, the way the fork's own CI does;
+3. signs the APK with a key generated for that job and destroyed afterwards;
+4. publishes the commit and the certificate's size and SHA-256.
+
+The kernel job then builds KernelSU from **that commit** and replaces `KSU_NEXT_MANAGER_LIST` in
+KernelSU's `Kbuild` with **that certificate**. Three gates hold it together: commit and uapi are
+compared before the compile (`ksu-userspace.sh`), the APK is checked the way the kernel checks it
+(certificate, v2 signature only, `ksud` inside), and the finished `Image` must contain this run's
+certificate and must not contain upstream's.
+
+What this means in practice:
+
+- **One kernel, one manager.** A kernel from run N accepts only the APK from run N. An older
+  manager, an upstream release or a manager from another run shows "Not installed". The APK is in
+  the kernel's artifact; if it is lost and the artifact has expired, rebuild.
+- **A new kernel always needs its manager installed** before root works - see
+  [After the flash: swap the manager](#after-the-flash-swap-the-manager).
+- **The key is not kept anywhere.** This repository is public and the key decides which app the
+  kernel gives root to, so it never leaves the runner. Only the certificate's hash is published,
+  and that is in every APK anyway.
+- The manager cannot patch boot images for LKM mode (the fork's LKMs are not built). This kernel has
+  KernelSU built in, so nothing uses that.
+- `build-ksu-manager.yml` can be run by hand to check that the recipe still builds. No kernel
+  trusts the APK from such a run.
 
 While it runs:
 
@@ -167,7 +213,9 @@ that paid for itself on the phone-2a pipeline.
 | 3 | `repo init` + `repo sync` | kleaf needs the whole multi-repo tree (`common`, `build`, `prebuilts`). Asserts the branch exists first and prints the candidates if not. 3 attempts, since the sync pulls tens of GB. |
 | 4 | Sublevel / KMI gate | The cheapest guard there is: `6.12` line + `SUBLEVEL == expected`. Wrong branch = wrong release string; wrong KMI line = modules do not load. |
 | 5 | Pin the build clock | `SOURCE_DATE_EPOCH` / `KBUILD_BUILD_TIMESTAMP` derived from the device's patch level, so rebuilds are reproducible. |
-| 6 | KernelSU-Next install | Its own `kernel/setup.sh` does the tree wiring. **Never** apply susfs4ksu's `10_enable_susfs_for_ksu.patch` on top - it targets upstream KernelSU and only produces rejects. |
+| 0 | `manager` job | Builds the spoofed KernelSU-Next manager from the kernel's own KernelSU commit, signed with a per-run key. Runs first because the kernel compiles in its commit and certificate. |
+| 6 | KernelSU-Next install | Its own `kernel/setup.sh` does the tree wiring, pinned to the commit the manager job built; `KSU_NEXT_MANAGER_LIST` is replaced with that manager's certificate. **Never** apply susfs4ksu's `10_enable_susfs_for_ksu.patch` on top - it targets upstream KernelSU and only produces rejects. |
+| 6b | Manager pairing gate | `ksu-userspace.sh`: same commit, same uapi, `ksud` inside the APK; stages the APK and `swap-manager.sh` into the artifact. After the build a second gate greps the `Image` for the certificate. |
 | 7 | KSU↔SUSFS API gate | Fails in ~2 min if the fork's `Kconfig` lacks `KSU_SUSFS`; otherwise every `CONFIG_KSU_SUSFS*` would be silently dropped and SUSFS would hide nothing. |
 | 8 | SUSFS patch | GitLab clone, optional commit pin, the two **6.12 pre-patch fixups** (`>=58` drop the `dma-buf` include in `fs/exec.c`; `>=69` `vma_data_pages` → `vma_pages`) and the two **post-patch helpers** (`VMA_PAD_START`, `page_size_compat.h`). Any `.rej` fails the run. |
 | 9 | Config | `.github/scripts/kodiak/susfs.config` patched into `gki_defconfig`, then re-grepped; the control build asserts `CONFIG_KSU*` is absent. |
@@ -275,6 +323,90 @@ setup, not from this signature.
 
 ---
 
+## After the flash: swap the manager
+
+Every kernel from this workflow accepts exactly one manager, the `<artifact>-manager-spoofed.apk`
+from its own run. Until that APK is installed the phone has **no root**, however healthy the
+kernel is. Do this on the first boot of a new kernel, before judging anything else:
+
+```bash
+# Git Bash, from the folder the artifact was extracted to
+ADB="/c/Users/coolk/OneDrive/Documents/platform-tools/adb.exe" \
+  bash <artifact>-swap-manager.sh <artifact>-manager-spoofed.apk
+```
+
+The script (`.github/scripts/kodiak/swap-manager.sh`, also shipped in the artifact):
+
+1. installs the new APK - a spoofed manager has a random package name, so this never *replaces*
+   the old one, it lands next to it;
+2. finds every other user-installed app that contains `lib/arm64-v8a/libksud.so` (that is, every
+   other KernelSU manager, whatever its package name) and uninstalls it after asking (`-y` skips
+   the question, `-n` only shows what it would do);
+3. opens the new manager once, which makes it install its own `ksud` to `/data/adb/ksud`;
+4. reports whether `adb shell su` works.
+
+Then, by hand:
+
+- **Turn root for adb shell back on** if you use it: the new manager is a new app and the shell's
+  grant does not carry over (Superuser tab → show system apps → Shell). App grants and module
+  settings live in `/data/adb` and are untouched.
+- **Reboot once.** On the first boot the old `ksud` was still in `/data/adb`, so the modules did
+  not load (no Zygisk/LSPosed, bootloader state shows unlocked). After the reboot they do.
+
+The same by hand, if the script is not available:
+
+```powershell
+& "$PT\adb.exe" install <artifact>-manager-spoofed.apk
+& "$PT\adb.exe" shell pm list packages -3        # find the old manager's random package name
+& "$PT\adb.exe" shell pm uninstall <old.manager.package>
+```
+
+Symptoms and what they mean:
+
+| Symptom | Cause |
+|---|---|
+| Manager home screen says **Not installed** | This APK is not the one the running kernel accepts (wrong run), or - on kernels built before 2026-12-13 - an older manager is still installed and the kernel crowned that one. Uninstall the old one. |
+| Manager says **Working** but `adb shell su` is "not found" | Root for the shell is off in the new manager. |
+| Root works but no Zygisk / LSPosed / hiding | The modules were skipped on this boot because `ksud` was still the old one. Reboot. |
+
+---
+
+## Taking an OTA
+
+Root lives in `boot`, and a full OTA replaces `boot`. The order that worked on 2026-12-13
+(CP4A.261105.040.D1 → CP4A.261205.008.B2), with the traps it turned up:
+
+1. **Build first.** Run this workflow against the **new** build's factory image and wait for green
+   gates. Download the artifact: `boot.img`, the manager APK and `swap-manager.sh`.
+2. **Back up** `/data/adb` (`adb shell su -c "tar --selinux -czf /sdcard/adb-backup.tgz -C /data adb"`,
+   then `adb pull`) and anything that exists only on the phone. Nothing below wipes data; this is
+   for the case where it stops booting.
+3. **Note the active slot**: `adb shell getprop ro.boot.slot_suffix`. The OTA writes the *other* one.
+4. **Sideload the full OTA zip** (not an incremental): `adb reboot sideload`, wait for the device
+   to show up as `sideload`, then `adb sideload kodiak-ota-<build>.zip`.
+   - Under this kernel the recovery **draws nothing** - the screen stays on the Google logo. It is
+     running; `adb devices` shows `sideload`.
+   - The transfer **ends at about 47 %** with `adb: failed to read command: No error`. That is the
+     normal end on Windows, not a failure.
+   - Recovery then drops **back into sideload mode by itself**. **Do not sideload again**: a second
+     run starts from the new slot, begins overwriting the old one and marks it unbootable.
+5. **Go to the bootloader and check what happened**: `adb reboot bootloader` (it works from sideload
+   mode), then `fastboot getvar current-slot`. If it changed to the other slot, the OTA is in.
+6. **Test the kernel without writing it**: `fastboot boot <artifact>-boot.img`. The phone should
+   boot the new build with Wi-Fi and cellular working. Root will be **off** - that is the manager,
+   not the kernel.
+7. **Swap the manager** as described above. The manager should say "Working".
+8. **Flash it**: `adb reboot bootloader`, confirm `fastboot getvar current-slot` once more, then
+   `fastboot flash boot_<slot> <artifact>-boot.img` and `fastboot reboot`. That reboot is also the
+   one that loads the modules.
+9. Run the checks in the next section.
+
+If the kernel does not boot at step 6, a reboot returns to the stock `boot` the OTA installed and
+nothing has been lost. The stock `boot.img` for the new build is in its factory image, and inside
+the OTA zip's `payload.bin`.
+
+---
+
 ## Verify AFTER flashing — this is the step that matters
 
 ```powershell
@@ -295,7 +427,7 @@ setup, not from this signature.
 | `verifiedbootstate` / `flash.locked` / `device_state` | `green` / `1` / `locked` — untouched by `boot`, so it must persist |
 | **the dmesg grep** | **no output.** Any hit = KMI/CRC mismatch → roll back |
 | Wi-Fi / camera / audio / cellular | all still working (they *are* vendor modules) |
-| KernelSU-Next manager | opens, shows its version, **SuSFS Controls & Info** present |
+| KernelSU-Next manager (the one from this kernel's run) | home screen says **Working**, **SuSFS Controls & Info** present. "Not installed" = wrong or old manager, see [After the flash](#after-the-flash-swap-the-manager) |
 
 Then re-run whatever integrity checks matter to you (Play Integrity API Checker, Wallet if you
 use it). A custom kernel changes the *kernel*; the hiding stack (SUSFS + your TrickyStore/keybox
